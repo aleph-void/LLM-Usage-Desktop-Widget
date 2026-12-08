@@ -211,6 +211,22 @@ def test_summary_text():
     assert w.summary_text([]) == ""
 
 
+def test_expired_login_keeps_its_numbers_grayed_and_marked():
+    data = [
+        w.ProviderUsage("Claude", limits=[w.Limit("s", 14)], error="login expired", expired=True),
+        w.ProviderUsage("Codex", limits=[w.Limit("s", 95)]),
+        w.ProviderUsage("Bedrock", summary="$1.00", error="AWS credentials expired", expired=True),
+        w.ProviderUsage("Vertex", error="Google login expired", expired=True),  # nothing known yet
+    ]
+    assert w.headline(data[0]) == ("14%", 14, "expired")
+    assert w.summary_parts(data) == [("Claude", "14%", "expired"), ("Codex", "95%", "critical"),
+                                     ("Bedrock", "$1.00", "expired"), ("Vertex", "–", "muted")]
+    text, spans = w.summary_spans(data)
+    assert text == "Claude 14% ⚠  Codex 95%  Bedrock $1.00 ⚠  Vertex –"
+    assert [text[a:a + n] for a, n in spans] == ["Claude 14% ⚠", "Bedrock $1.00 ⚠"]
+    assert w.summary_text(data) == text
+
+
 # -- headline: credits left once the plan is used up ----------------------------
 
 def full_with_credits(**credits):

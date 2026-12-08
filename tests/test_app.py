@@ -39,6 +39,8 @@ def test_fetch_all_handles_each_outcome(monkeypatch):
     assert [(u.name, u.error) for u in results] == [
         ("A", ""), ("C", "log in again"), ("D", "'boom'"), ("E", "ValueError")]
     assert all(u.fetched_at == 1234.0 for u in results)
+    # Only a login problem marks the provider expired, which grays out its last numbers.
+    assert [u.expired for u in results] == [False, True, False, False]
 
 
 def test_fetch_all_with_nothing_set_up():

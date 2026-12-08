@@ -50,6 +50,11 @@ def test_parts():
                               ("Bedrock", "$3.00", "normal"), ("Broken", "–", "muted")]
 
 
+def test_parts_gray_out_an_expired_login():
+    strip = make_strip([w.ProviderUsage("Claude", limits=[w.Limit("s", 99)], error="x", expired=True)])
+    assert strip._parts() == [("Claude", "99%", "expired")]
+
+
 def test_parts_switch_to_credits_left_once_the_plan_is_full():
     strip = make_strip([
         w.ProviderUsage("Claude", limits=[w.Limit("s", 100)], credits=w.Credits(used=45, cap=50, unit="$")),

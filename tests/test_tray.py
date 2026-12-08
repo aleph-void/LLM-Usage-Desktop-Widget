@@ -375,6 +375,21 @@ def test_tray_keeps_stale_numbers(linux_tray, gtk):
     assert tray.ind.label.startswith("Claude 92%")
 
 
+def test_tray_marks_an_expired_login(linux_tray, gtk):
+    run_idle(gtk)
+    tray = linux_tray
+    tray._apply([w.ProviderUsage("Claude", error="login expired", expired=True), *tray.data[1:]])
+    assert tray.ind.label.startswith("Claude 92% ⚠  Codex 80%")
+    assert tray.data[0].limits and tray.data[0].expired
+
+
+def test_gauge_image_grays_out_an_expired_login():
+    pytest.importorskip("PIL")
+    data = [w.ProviderUsage("Claude", limits=[w.Limit("s", 95)], error="login expired", expired=True)]
+    img = w.gauge_image(data, size=100)
+    assert img.getpixel((50, 80))[:3] == rgb(w.THEME["expired"])
+
+
 def test_tray_tick(linux_tray, gtk, monkeypatch):
     run_idle(gtk)
     tray = linux_tray

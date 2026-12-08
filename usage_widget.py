@@ -113,6 +113,7 @@ class ProviderUsage:
     summary: str = ""  # top-bar text when no limit has a percentage, e.g. "$12.34"
     account: str = ""  # whose numbers these are, so a synced cutoff only applies to that account
     credits: Credits | None = None  # usage credits, when the provider reports any
+    expired: bool = False  # the login is missing, expired or rejected: any numbers shown are the last good ones
 
 
 class AuthError(Exception):
@@ -1432,7 +1433,7 @@ def fetch_all() -> list[ProviderUsage]:
         except NotUsed:
             continue
         except AuthError as e:
-            u = ProviderUsage(name, error=str(e))
+            u = ProviderUsage(name, error=str(e), expired=True)
         except Exception as e:  # never let one provider break the widget
             u = ProviderUsage(name, error=str(e) or type(e).__name__)
         u.fetched_at = time.time()
@@ -1915,6 +1916,7 @@ THEME = {
     "warning": "#f0b429",
     "critical": "#ef5350",
     "error": "#ff8a80",
+    "expired": "#6b6d75",  # a provider whose login has expired: its last numbers, grayed out
     "claude": "#d97757",
     "codex": "#10a37f",
     "bedrock": "#ff9900",
@@ -2137,11 +2139,11 @@ class Widget:
                          justify="left").pack(anchor="w", pady=(4, 0))
 
             for lim in u.limits:
-                self._draw_limit(panel, lim)
+                self._draw_limit(panel, lim, u.expired)
 
         self._bind_drag(self.body)
 
-    def _draw_limit(self, parent, lim: Limit):
+    def _draw_limit(self, parent, lim: Limit, expired: bool = False):
         tk = self.tk
         row = tk.Frame(parent, bg=THEME["panel"])
         row.pack(fill="x", pady=(6, 0))
@@ -2151,8 +2153,9 @@ class Widget:
         if lim.percent is None:
             self._draw_reset(row, lim)
             return
-        color = THEME[lim.level()]
-        tk.Label(top, text=f"{lim.percent:.0f}%", fg=color if lim.level() != "normal" else THEME["fg"],
+        # An expired login's last numbers are grayed out, bar and all.
+        color = THEME["expired" if expired else lim.level()]
+        tk.Label(top, text=f"{lim.percent:.0f}%", fg=color if expired or lim.level() != "normal" else THEME["fg"],
                  bg=THEME["panel"], font=self.f_label).pack(side="right")
 
         bar = tk.Canvas(row, width=BAR_WIDTH, height=BAR_HEIGHT, bg=THEME["panel"], highlightthickness=0, bd=0)
@@ -2325,19 +2328,13 @@ class Tray:
         Gtk = self.Gtk
         # Top bar: the fullest limit of each provider, e.g. "Claude 99%  Codex 13%", or its credits left
         # once that limit is full, e.g. "Claude 75% left".
-        parts, worst = [], "normal"
-        rank = {"normal": 0, "warning": 1, "critical": 2}
-        for u in self.data:
-            top = headline(u)
-            if top:
-                text, _, level = top
-                parts.append(f"{u.name} {text}")
-                if rank[level] > rank[worst]:
-                    worst = level
-            elif u.summary:
-                parts.append(f"{u.name} {u.summary}")
-            elif u.error:
-                parts.append(f"{u.name} –")
+        # The label is plain text, so an expired login's last numbers are marked instead of grayed:
+        # "Claude 14% ⚠", and they leave the icon's color alone.
+        text, worst = summary_text(self.data), "normal"
+        rank = {"warning": 1, "critical": 2}
+        for _, _, level in summary_parts(self.data):
+            if rank.get(level, 0) > rank.get(worst, 0):
+                worst = level
         if self.data and not any(u.limits for u in self.data):
             worst = "error"
         cfg = load_config()
@@ -2345,7 +2342,7 @@ class Tray:
             self.ind.set_label("", "")
             self.ind.set_icon_full("llm-usage-logo", "LLM usage")
         else:
-            self.ind.set_label("  ".join(parts) if parts else "…", "")
+            self.ind.set_label(text or "…", "")
             self.ind.set_icon_full(f"llm-usage-{worst}", "LLM usage")
         # Some top bars show the title as the icon's tooltip.
         self.ind.set_title("LLM Usage" + (f" — {update_label(self.update)}" if self.update else ""))
@@ -2457,28 +2454,56 @@ def headline(u: ProviderUsage) -> tuple[str, float, str] | None:
     """(text, percent, level) the top bar and gauge show for a provider: its fullest limit, e.g. ("99%", 99.4,
     "critical"), or, once that limit is at 100% and the provider reports usage credits, what is left of those,
     e.g. ("75% left", 25, "normal"). The percent is the share used, what a gauge fills to.
+
+    A provider whose login has expired keeps its last numbers at the level "expired", which every
+    surface grays out, so they are not taken for current ones.
     """
     top = top_limit(u)
     if top is None:
         return None
     if top.percent >= 100 and u.credits is not None:
         text, used, level = credits_headline(u.credits)
-        return text, top.percent if used is None else used, level
-    return f"{top.percent:.0f}%", top.percent, top.level()
+        result = text, top.percent if used is None else used, level
+    else:
+        result = f"{top.percent:.0f}%", top.percent, top.level()
+    return (*result[:2], "expired") if u.expired else result
 
 
-def summary_text(data: list[ProviderUsage]) -> str:
-    """e.g. "Claude 99%  Codex 13%" — the fullest limit of each provider, or its credits left once that is full."""
+EXPIRED_MARK = " ⚠"  # follows an expired provider's numbers where the text itself cannot be grayed
+
+
+def summary_parts(data: list[ProviderUsage]) -> list[tuple[str, str, str]]:
+    """(provider, value, level) the top bar shows for each provider, e.g. ("Claude", "99%", "critical"):
+    its headline, else its summary ("normal"), else "–" ("muted") when it failed with nothing to show."""
     parts = []
     for u in data:
         top = headline(u)
         if top:
-            parts.append(f"{u.name} {top[0]}")
+            parts.append((u.name, top[0], top[2]))
         elif u.summary:
-            parts.append(f"{u.name} {u.summary}")
+            parts.append((u.name, u.summary, "expired" if u.expired else "normal"))
         elif u.error:
-            parts.append(f"{u.name} –")
-    return "  ".join(parts)
+            parts.append((u.name, "–", "muted"))
+    return parts
+
+
+def summary_spans(data: list[ProviderUsage]) -> tuple[str, list[tuple[int, int]]]:
+    """summary_text and the (start, length) of each expired provider's part in it, to gray out."""
+    text, spans = "", []
+    for name, value, level in summary_parts(data):
+        if text:
+            text += "  "
+        part = f"{name} {value}" + (EXPIRED_MARK if level == "expired" else "")
+        if level == "expired":
+            spans.append((len(text), len(part)))
+        text += part
+    return text, spans
+
+
+def summary_text(data: list[ProviderUsage]) -> str:
+    """e.g. "Claude 99%  Codex 13%" — the fullest limit of each provider, or its credits left once that is full.
+    An expired login's last numbers are marked, e.g. "Claude 14% ⚠"."""
+    return summary_spans(data)[0]
 
 
 def gauge_image(data: list[ProviderUsage], size: int = 64):
@@ -2502,7 +2527,7 @@ def gauge_image(data: list[ProviderUsage], size: int = 64):
         if top and top[1] > 0:
             _, percent, level = top
             height = (size - 2 * gap) * min(100, percent) / 100
-            draw.rectangle((x0, size - gap - height, x1, size - gap), fill=THEME[level])
+            draw.rectangle((x0, size - gap - height, x1, size - gap), fill=THEME[level])  # "expired" is gray
     return img
 
 
@@ -2839,17 +2864,7 @@ class TaskbarStrip:
     def _parts(self) -> list[tuple[str, str, str]]:
         """(provider, value, level) for each provider, e.g. ("Claude", "99%", "critical") or, once its plan
         is used up and it has usage credits, ("Claude", "75% left", "normal")."""
-        parts = []
-        for u in self.tray.data:
-            top = headline(u)
-            if top:
-                text, _, level = top
-                parts.append((u.name, text, level))
-            elif u.summary:
-                parts.append((u.name, u.summary, "normal"))
-            elif u.error:
-                parts.append((u.name, "–", "muted"))
-        return parts or [("LLM usage", "…", "muted")]
+        return summary_parts(self.tray.data) or [("LLM usage", "…", "muted")]
 
     def _width(self, parts, layout: str) -> int:
         pad = self.pad
@@ -2882,7 +2897,8 @@ class TaskbarStrip:
         fg = "#000000" if light else "#ffffff"
         colors = {"normal": fg, "muted": "#5f6068" if light else THEME["muted"],
                   "warning": "#a86b00" if light else THEME["warning"],
-                  "critical": "#c62828" if light else THEME["critical"]}
+                  "critical": "#c62828" if light else THEME["critical"],
+                  "expired": "#9a9ca5" if light else THEME["expired"]}
 
         for child in self.inner.winfo_children():
             child.destroy()
@@ -2896,7 +2912,9 @@ class TaskbarStrip:
             tk.Label(self.inner, image=self.photo, bg=bg, padx=pad, pady=0, bd=0).pack()
             parts = []
         for i, (name, value, level) in enumerate(parts):
-            name_label = tk.Label(self.inner, text=name, font=font, fg=fg, bg=bg, padx=0, pady=0, bd=0)
+            # An expired login grays out the whole part, its name too, not only the number.
+            name_fg = colors["expired"] if level == "expired" else fg
+            name_label = tk.Label(self.inner, text=name, font=font, fg=name_fg, bg=bg, padx=0, pady=0, bd=0)
             value_label = tk.Label(self.inner, text=value, font=bold, fg=colors[level], bg=bg, padx=0, pady=0, bd=0)
             if layout == "line":
                 name_label.pack(side="left", padx=(pad * 2 if i else pad, pad // 2))
@@ -3118,7 +3136,7 @@ class DesktopTray:
         return self.pystray.Menu(*items)
 
     def _render(self):
-        text = summary_text(self.data)
+        text, expired = summary_spans(self.data)
         collapsed = self.cfg.get("collapsed", False)
         if collapsed:
             # Black on macOS, where it is marked as a template image below so the menu bar tints it.
@@ -3136,7 +3154,10 @@ class DesktopTray:
             # Show the summary next to the icon, like the Linux top bar.
             try:
                 button = self.icon._status_item.button()
-                button.setTitle_(" " + text if text and not collapsed else "")
+                title = " " + text if text and not collapsed else ""
+                button.setTitle_(title)
+                if title and expired:
+                    button.setAttributedTitle_(mac_grayed_title(title, [(a + 1, n) for a, n in expired]))
                 button.setImagePosition_(2)  # NSImageLeft
                 button.image().setTemplate_(collapsed)
             except Exception:
@@ -3179,6 +3200,19 @@ class DesktopTray:
             self.icon.stop()
         else:
             self.icon.run(setup=setup)
+
+
+def mac_grayed_title(title: str, spans: list[tuple[int, int]]):
+    """The menu bar title with each (start, length) span grayed out, as an NSAttributedString."""
+    from AppKit import NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName
+    from Foundation import NSMutableAttributedString
+
+    s = NSMutableAttributedString.alloc().initWithString_(title)
+    s.addAttribute_value_range_(NSFontAttributeName, NSFont.menuBarFontOfSize_(0), (0, s.length()))
+    for start, length in spans:
+        # NSString ranges count UTF-16 units; provider names and the mark are all in the BMP.
+        s.addAttribute_value_range_(NSForegroundColorAttributeName, NSColor.tertiaryLabelColor(), (start, length))
+    return s
 
 
 def warn(msg: str) -> None:

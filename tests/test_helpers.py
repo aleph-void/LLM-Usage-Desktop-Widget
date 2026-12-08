@@ -220,11 +220,40 @@ def test_expired_login_keeps_its_numbers_grayed_and_marked():
     ]
     assert w.headline(data[0]) == ("14%", 14, "expired")
     assert w.summary_parts(data) == [("Claude", "14%", "expired"), ("Codex", "95%", "critical"),
-                                     ("Bedrock", "$1.00", "expired"), ("Vertex", "–", "muted")]
+                                     ("Bedrock", "$1.00", "expired"), ("Vertex", "expired", "expired")]
     text, spans = w.summary_spans(data)
-    assert text == "Claude 14% ⚠  Codex 95%  Bedrock $1.00 ⚠  Vertex –"
-    assert [text[a:a + n] for a, n in spans] == ["Claude 14% ⚠", "Bedrock $1.00 ⚠"]
+    assert text == "Claude 14% ⚠  Codex 95%  Bedrock $1.00 ⚠  Vertex expired"
+    assert [text[a:a + n] for a, n in spans] == ["Claude 14% ⚠", "Bedrock $1.00 ⚠", "Vertex expired"]
     assert w.summary_text(data) == text
+
+
+def test_last_numbers_survive_a_restart():
+    reset = w.datetime(2030, 1, 1, tzinfo=w.timezone.utc)
+    good = w.ProviderUsage("Claude", plan="max", account="a/o", limits=[w.Limit("Session (5h)", 14, reset)])
+    w.keep_last_numbers([good, w.ProviderUsage("Codex", error="network: down")], [])
+    # The app restarts (nothing in memory) and finds the login expired: the saved numbers come back.
+    expired = w.ProviderUsage("Claude", error="login expired", expired=True)
+    w.keep_last_numbers([expired], [])
+    assert (expired.plan, expired.account) == ("max", "a/o")
+    assert [(l.label, l.percent, l.resets_at) for l in expired.limits] == [("Session (5h)", 14, reset)]
+    assert w.summary_text([expired]) == "Claude 14% ⚠"
+    # In memory wins over the file, and nothing is saved for a provider that only ever failed.
+    newer = w.ProviderUsage("Claude", limits=[w.Limit("Session (5h)", 50)])
+    again = w.ProviderUsage("Claude", error="login expired", expired=True)
+    w.keep_last_numbers([again], [newer])
+    assert again.limits[0].percent == 50
+    codex = w.ProviderUsage("Codex", error="login expired", expired=True)
+    w.keep_last_numbers([codex], [])
+    assert not codex.limits and w.summary_text([codex]) == "Codex expired"
+
+
+def test_saved_numbers_too_old_or_broken_are_ignored(monkeypatch):
+    path = w.config_dir() / w.LAST_USAGE_FILE
+    w._write_json(path, {"Claude": {"at": w.time.time() - w.LAST_USAGE_MAX_AGE - 1, "limits": []},
+                         "Codex": {"at": "soon", "limits": "x"}})
+    data = [w.ProviderUsage("Claude", error="e", expired=True), w.ProviderUsage("Codex", error="e")]
+    w.keep_last_numbers(data, [])
+    assert not data[0].limits and not data[1].limits
 
 
 # -- headline: credits left once the plan is used up ----------------------------

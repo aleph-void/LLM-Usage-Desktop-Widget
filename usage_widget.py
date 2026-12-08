@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-__version__ = "1.0.11"
+__version__ = "1.0.12"
 
 APP_NAME = "llm-usage-widget"
 USER_AGENT = f"llm-usage-widget/{__version__}"
@@ -1441,6 +1441,57 @@ def fetch_all() -> list[ProviderUsage]:
     return results
 
 
+LAST_USAGE_FILE = "last-usage.json"
+LAST_USAGE_MAX_AGE = 30 * 86400  # older saved numbers are not worth showing
+
+
+def _usage_record(u: ProviderUsage) -> dict:
+    return {"at": u.fetched_at or time.time(), "plan": u.plan, "account": u.account, "summary": u.summary,
+            "limits": [{"label": lim.label, "percent": lim.percent, "severity": lim.severity,
+                        "resets_at": lim.resets_at.isoformat() if lim.resets_at else None} for lim in u.limits]}
+
+
+def _usage_from_record(name: str, rec) -> ProviderUsage | None:
+    try:
+        if not 0 <= time.time() - float(rec["at"]) < LAST_USAGE_MAX_AGE:
+            return None
+        limits = [Limit(str(lim["label"]), None if lim.get("percent") is None else float(lim["percent"]),
+                        parse_time(lim.get("resets_at")), str(lim.get("severity") or ""))
+                  for lim in rec["limits"]]
+        return ProviderUsage(name, plan=str(rec.get("plan") or ""), limits=limits,
+                             account=str(rec.get("account") or ""), summary=str(rec.get("summary") or ""))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def keep_last_numbers(results: list[ProviderUsage], previous: list[ProviderUsage]) -> None:
+    """Keep each failed provider's last good numbers, flagged stale by its error (grayed out when its
+    login expired). They come from the previous refresh, or after a restart from last-usage.json, where
+    every good result is saved, so a login that expired while the app was closed still shows them."""
+    path = config_dir() / LAST_USAGE_FILE
+    saved = _read_json(path) or {}
+    before = {u.name: u for u in previous}
+    changed = False
+    for u in results:
+        if not u.error:
+            if u.limits or u.summary:
+                saved[u.name] = _usage_record(u)
+                changed = True
+            continue
+        if u.limits or u.summary:
+            continue
+        old = before.get(u.name)
+        if not (old and (old.limits or old.summary)):
+            old = _usage_from_record(u.name, saved.get(u.name))
+        if old and (old.limits or old.summary):
+            u.limits, u.plan, u.account, u.summary = old.limits, old.plan, old.account, old.summary
+    if changed:
+        try:
+            _write_json(path, saved)
+        except OSError:
+            pass
+
+
 # --------------------------------------------------------------------------
 # Cutoff quotas: stop the CLIs before a limit runs out
 # --------------------------------------------------------------------------
@@ -2084,12 +2135,7 @@ class Widget:
     def _apply(self, results: list[ProviderUsage], update: dict | None = None):
         self.fetching = False
         self.last_fetch = time.time()
-        previous = {u.name: u for u in self.data}
-        for u in results:
-            # Keep the last good numbers on transient failures, flagged as stale.
-            old = previous.get(u.name)
-            if u.error and not u.limits and old and old.limits:
-                u.limits, u.plan, u.account = old.limits, old.plan, old.account
+        keep_last_numbers(results, self.data)
         self.data = results
         self.update = update
         self.cfg = self._load_config()  # a reached cutoff was cleared, or another computer changed a setting
@@ -2286,11 +2332,7 @@ class Tray:
     def _apply(self, results: list[ProviderUsage], update: dict | None = None):
         self.fetching = False
         self.last_fetch = time.time()
-        previous = {u.name: u for u in self.data}
-        for u in results:
-            old = previous.get(u.name)
-            if u.error and not u.limits and old and old.limits:
-                u.limits, u.plan, u.account = old.limits, old.plan, old.account
+        keep_last_numbers(results, self.data)
         self.data = results
         self.update = update
         self.render()
@@ -2474,7 +2516,8 @@ EXPIRED_MARK = " ⚠"  # follows an expired provider's numbers where the text it
 
 def summary_parts(data: list[ProviderUsage]) -> list[tuple[str, str, str]]:
     """(provider, value, level) the top bar shows for each provider, e.g. ("Claude", "99%", "critical"):
-    its headline, else its summary ("normal"), else "–" ("muted") when it failed with nothing to show."""
+    its headline, else its summary ("normal"), else "expired" when its login expired with nothing to show,
+    else "–" ("muted") when it failed with nothing to show. An expired login's numbers are at level "expired"."""
     parts = []
     for u in data:
         top = headline(u)
@@ -2482,6 +2525,8 @@ def summary_parts(data: list[ProviderUsage]) -> list[tuple[str, str, str]]:
             parts.append((u.name, top[0], top[2]))
         elif u.summary:
             parts.append((u.name, u.summary, "expired" if u.expired else "normal"))
+        elif u.expired:
+            parts.append((u.name, "expired", "expired"))  # a login that expired before any numbers came in
         elif u.error:
             parts.append((u.name, "–", "muted"))
     return parts
@@ -2493,7 +2538,7 @@ def summary_spans(data: list[ProviderUsage]) -> tuple[str, list[tuple[int, int]]
     for name, value, level in summary_parts(data):
         if text:
             text += "  "
-        part = f"{name} {value}" + (EXPIRED_MARK if level == "expired" else "")
+        part = f"{name} {value}" + (EXPIRED_MARK if level == "expired" and value != "expired" else "")
         if level == "expired":
             spans.append((len(text), len(part)))
         text += part
@@ -3164,11 +3209,7 @@ class DesktopTray:
                 pass
 
     def _apply(self, results: list[ProviderUsage], update: dict | None = None):
-        previous = {u.name: u for u in self.data}
-        for u in results:
-            old = previous.get(u.name)
-            if u.error and not u.limits and old and old.limits:
-                u.limits, u.plan, u.account = old.limits, old.plan, old.account
+        keep_last_numbers(results, self.data)
         self.data = results
         self.update = update
         self.cfg = load_config()  # a reached cutoff was cleared, or another computer changed a setting

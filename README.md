@@ -216,8 +216,9 @@ widget tries again an hour later and otherwise carries on as usual. To turn the 
 Claude Code and Codex refresh their own tokens while you use them. If you haven't used one for a while,
 its access token may expire and the widget will say so. Its last numbers stay in the status bar, grayed
 out on the Windows taskbar and the macOS menu bar (and in the tray gauge and floating widget), and marked
-with ⚠ in the Linux top bar, whose label cannot be colored — e.g. `Claude 14% ⚠`. Open that CLI once and
-the widget picks up the new token on its next refresh. The widget deliberately does not refresh tokens itself, because rotating
+with ⚠ in the Linux top bar, whose label cannot be colored — e.g. `Claude 14% ⚠`. The last numbers are
+saved, so this works even if the login expired while the widget was closed; with no numbers saved at all
+it shows `Claude expired`. Open that CLI once and the widget picks up the new token on its next refresh. The widget deliberately does not refresh tokens itself, because rotating
 the refresh token would log the CLI out.
 
 ## Known issue: Ubuntu with GNOME 50
